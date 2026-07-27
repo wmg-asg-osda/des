@@ -21,29 +21,34 @@
     margin: 0; padding: 2rem 1.25rem; background: var(--bg); color: var(--fg);
     font: 15px/1.55 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
   }
-  main { max-width: 1000px; margin: 0 auto; }
+  main { max-width: 1150px; margin: 0 auto; }
   h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
   .sub { color: var(--muted); font-size: .9rem; margin: 0 0 1.5rem; }
   .bar { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; margin-bottom: 1rem; }
-  button {
+  button, select {
     font: inherit; padding: .5rem .9rem; border-radius: 6px; cursor: pointer;
     border: 1px solid var(--line); background: var(--head); color: var(--fg);
   }
-  button:hover { border-color: var(--accent); color: var(--accent); }
+  button:hover, select:hover { border-color: var(--accent); color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
   .count { color: var(--muted); font-size: .9rem; }
   .scroll { overflow-x: auto; border: 1px solid var(--line); border-radius: 8px; }
   table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
-  th, td { padding: .55rem .8rem; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
-  th { background: var(--head); font-weight: 600; font-size: .82rem; letter-spacing: .02em;
+  th, td { padding: .5rem .8rem; text-align: left; white-space: nowrap; border-bottom: 1px solid var(--line); }
+  th { background: var(--head); font-weight: 600; font-size: .8rem; letter-spacing: .02em;
        text-transform: uppercase; color: var(--muted); position: sticky; top: 0; }
   tbody tr:nth-child(even) { background: var(--zebra); }
   tbody tr:last-child td { border-bottom: 0; }
   td.num { text-align: right; }
+  tr.click { cursor: pointer; }
+  tr.click:hover { background: var(--head); }
+  tr.click:hover td:first-child { color: var(--accent); }
   .msg { padding: 1.25rem; border: 1px solid var(--line); border-radius: 8px;
          background: var(--head); color: var(--muted); }
   .msg strong { color: var(--fg); }
   code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .88em; }
   footer { margin-top: 1.5rem; color: var(--muted); font-size: .82rem; }
+  .hint { color: var(--muted); font-size: .85rem; margin: 0 0 .75rem; }
 </style>
 </head>
 <body>
@@ -52,16 +57,21 @@
   <p class="sub">Design-time cycles measured in Visual Components. Read-only.</p>
 
   <div class="bar">
+    <button id="back" style="display:none">&larr; All runs</button>
+    <label class="count" for="model">Model</label>
+    <select id="model"><option value="">All models</option></select>
     <button id="csv" disabled>Download CSV</button>
+    <button id="csvAll">Download all actuator times</button>
     <button id="reload">Refresh</button>
     <span class="count" id="count"></span>
   </div>
 
+  <p class="hint" id="hint">Click any run to see its per-actuator cycle times.</p>
   <div id="out"><div class="msg">Loading…</div></div>
 
   <footer>
-    Source: <code>design_cycles</code> in <code>vc_des.db</code>, synchronised to Supabase.
-    Times are UTC. Duration is wall-clock cycle time.
+    Source: <code>design_cycles</code> and <code>design_events</code> in <code>vc_des.db</code>,
+    synchronised to Supabase. Times are UTC; durations are wall-clock seconds.
   </footer>
 </main>
 
@@ -71,98 +81,190 @@
   var cfg = window.HALA_CONFIG || {};
   var out = document.getElementById("out");
   var csvBtn = document.getElementById("csv");
+  var csvAllBtn = document.getElementById("csvAll");
+  var backBtn = document.getElementById("back");
   var countEl = document.getElementById("count");
-  var rows = [];
+  var hintEl = document.getElementById("hint");
+  var modelSel = document.getElementById("model");
 
-  var COLS = [
-    ["run_id",           "Run"],
-    ["cycle_number",     "Cycle",    true],
-    ["started_at_utc",   "Started (UTC)"],
-    ["model_name",       "Model"],
-    ["cycle_duration_s", "Duration (s)", true]
+  var allCycles = [], cycles = [], actuators = [], detailRun = null;
+
+  var CYCLE_COLS = [
+    ["run_id", "Run"], ["cycle_number", "Cycle", 1],
+    ["started_at_utc", "Started (UTC)"], ["model_name", "Model"],
+    ["cycle_duration_s", "Duration (s)", 1]
+  ];
+  var ACT_COLS = [
+    ["des_station", "DES station"], ["vueone_component", "Actuator"],
+    ["component", "VC name"], ["state", "State"],
+    ["samples", "Samples", 1], ["min_s", "Min (s)", 1],
+    ["mean_s", "Mean (s)", 1], ["median_s", "Median (s)", 1], ["max_s", "Max (s)", 1]
   ];
 
-  function msg(html) { out.innerHTML = '<div class="msg">' + html + "</div>"; }
+  function msg(h) { out.innerHTML = '<div class="msg">' + h + "</div>"; }
+  function esc(v) { return String(v === null || v === undefined ? "" : v).replace(/[<>&]/g, ""); }
 
-  function fmtTime(v) {
-    if (!v) return "";
-    var d = new Date(v);
-    if (isNaN(d)) return v;
-    return d.toISOString().replace("T", " ").slice(0, 19);
+  function fmt(col, v) {
+    if (col === "started_at_utc") {
+      if (!v) return "";
+      var d = new Date(v);
+      return isNaN(d) ? v : d.toISOString().replace("T", " ").slice(0, 19);
+    }
+    if (/_s$/.test(col)) return (v === null || v === undefined || v === "") ? "" : Number(v).toFixed(2);
+    return (v === null || v === undefined) ? "" : v;
   }
 
-  function fmtDur(v) {
-    return (v === null || v === undefined || v === "") ? "" : Number(v).toFixed(2);
-  }
-
-  function render() {
-    if (!rows.length) { msg("No cycles recorded yet."); return; }
+  function table(cols, rows, clickable) {
     var h = '<div class="scroll"><table><thead><tr>';
-    COLS.forEach(function (c) { h += "<th>" + c[1] + "</th>"; });
+    cols.forEach(function (c) { h += "<th>" + c[1] + "</th>"; });
     h += "</tr></thead><tbody>";
-    rows.forEach(function (r) {
-      h += "<tr>";
-      COLS.forEach(function (c) {
-        var k = c[0], v = r[k];
-        if (k === "started_at_utc") v = fmtTime(v);
-        else if (k === "cycle_duration_s") v = fmtDur(v);
-        else if (v === null || v === undefined) v = "";
-        h += '<td' + (c[2] ? ' class="num"' : "") + ">" + String(v).replace(/[<>&]/g, "") + "</td>";
+    rows.forEach(function (r, i) {
+      h += clickable ? '<tr class="click" data-i="' + i + '">' : "<tr>";
+      cols.forEach(function (c) {
+        h += '<td' + (c[2] ? ' class="num"' : "") + ">" + esc(fmt(c[0], r[c[0]])) + "</td>";
       });
       h += "</tr>";
     });
-    out.innerHTML = h + "</tbody></table></div>";
-    countEl.textContent = rows.length + " cycle" + (rows.length === 1 ? "" : "s");
+    return h + "</tbody></table></div>";
+  }
+
+  function showCycles() {
+    detailRun = null;
+    backBtn.style.display = "none";
+    modelSel.style.display = "";
+    csvAllBtn.style.display = "";
+    hintEl.textContent = "Click any run to see its per-actuator cycle times.";
+    if (!cycles.length) { msg("No cycles for this model."); csvBtn.disabled = true; return; }
+    out.innerHTML = table(CYCLE_COLS, cycles, true);
+    countEl.textContent = cycles.length + " cycle" + (cycles.length === 1 ? "" : "s");
+    csvBtn.disabled = false;
+    [].forEach.call(out.querySelectorAll("tr.click"), function (tr) {
+      tr.addEventListener("click", function () {
+        showDetail(cycles[+tr.getAttribute("data-i")].run_id);
+      });
+    });
+  }
+
+  function showDetail(runId) {
+    detailRun = runId;
+    backBtn.style.display = "";
+    modelSel.style.display = "none";
+    csvAllBtn.style.display = "none";
+    var rows = actuators.filter(function (a) { return a.run_id === runId; });
+    rows.sort(function (a, b) {
+      return (a.des_station || "zz").localeCompare(b.des_station || "zz") ||
+             (a.vueone_component || "").localeCompare(b.vueone_component || "") ||
+             (a.state || "").localeCompare(b.state || "");
+    });
+    var model = (cycles.filter(function (c) { return c.run_id === runId; })[0] || {}).model_name || "";
+    hintEl.innerHTML = "Per-actuator cycle times for <code>" + esc(runId) + "</code>" +
+                       (model ? " &middot; " + esc(model) : "");
+    if (!rows.length) { msg("No per-actuator data recorded for this run."); csvBtn.disabled = true; return; }
+    out.innerHTML = table(ACT_COLS, rows, false);
+    countEl.textContent = rows.length + " actuator state" + (rows.length === 1 ? "" : "s");
     csvBtn.disabled = false;
   }
 
-  function toCSV() {
-    var esc = function (v) {
+  function toCSV(cols, rows, extra) {
+    var q = function (v) {
       v = (v === null || v === undefined) ? "" : String(v);
       return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
     };
-    var lines = [COLS.map(function (c) { return esc(c[1]); }).join(",")];
+    var head = (extra || []).map(function (c) { return q(c[1]); })
+                 .concat(cols.map(function (c) { return q(c[1]); }));
+    var lines = [head.join(",")];
     rows.forEach(function (r) {
-      lines.push(COLS.map(function (c) {
-        var v = r[c[0]];
-        if (c[0] === "started_at_utc") v = fmtTime(v);
-        else if (c[0] === "cycle_duration_s") v = fmtDur(v);
-        return esc(v);
-      }).join(","));
+      var line = (extra || []).map(function (c) { return q(fmt(c[0], r[c[0]])); })
+                   .concat(cols.map(function (c) { return q(fmt(c[0], r[c[0]])); }));
+      lines.push(line.join(","));
     });
-    return "﻿" + lines.join("\r\n");     // BOM so Excel opens it cleanly
+    return "﻿" + lines.join("\r\n");
   }
 
-  csvBtn.addEventListener("click", function () {
-    var blob = new Blob([toCSV()], { type: "text/csv;charset=utf-8" });
+  function download(text, name) {
+    var b = new Blob([text], { type: "text/csv;charset=utf-8" });
     var a = document.createElement("a");
-    a.href = URL.createObjectURL(blob);
-    a.download = "smc_vc_cycle_times.csv";
+    a.href = URL.createObjectURL(b);
+    a.download = name;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 1000);
-  });
-
-  function load() {
-    if (!cfg.url || !cfg.anonKey) {
-      msg("<strong>Not configured yet.</strong> Set the Supabase project URL and anon key in " +
-          "<code>config.js</code>.");
-      return;
-    }
-    csvBtn.disabled = true;
-    msg("Loading…");
-    var url = cfg.url.replace(/\/+$/, "") + "/rest/v1/" + (cfg.view || "hala_cycles") +
-      "?select=run_id,cycle_number,started_at_utc,model_name,cycle_duration_s" +
-      "&order=started_at_utc.desc&limit=5000";
-
-    fetch(url, { headers: { apikey: cfg.anonKey, Authorization: "Bearer " + cfg.anonKey } })
-      .then(function (r) {
-        if (!r.ok) return r.text().then(function (t) { throw new Error("HTTP " + r.status + " — " + t.slice(0, 200)); });
-        return r.json();
-      })
-      .then(function (d) { rows = d || []; render(); })
-      .catch(function (e) { msg("<strong>Could not load data.</strong><br>" + String(e.message || e)); });
   }
 
+  var RUN_COLS = [["run_id", "Run"], ["model_name", "Model"]];
+
+  csvBtn.addEventListener("click", function () {
+    if (detailRun) {
+      var rows = actuators.filter(function (a) { return a.run_id === detailRun; });
+      download(toCSV(ACT_COLS, rows, RUN_COLS), "actuator_times_" + detailRun + ".csv");
+    } else {
+      download(toCSV(CYCLE_COLS, cycles), "smc_vc_cycle_times.csv");
+    }
+  });
+
+  csvAllBtn.addEventListener("click", function () {
+    var m = modelSel.value;
+    var rows = m ? actuators.filter(function (a) { return a.model_name === m; }) : actuators;
+    download(toCSV(ACT_COLS, rows, RUN_COLS), "actuator_times_all.csv");
+  });
+
+  backBtn.addEventListener("click", showCycles);
+
+  function applyFilter() {
+    var m = modelSel.value;
+    cycles = m ? allCycles.filter(function (r) { return r.model_name === m; }) : allCycles.slice();
+    showCycles();
+  }
+
+  function fillModels() {
+    var seen = {}, names = [];
+    allCycles.forEach(function (r) {
+      var m = r.model_name || "";
+      if (m && !seen[m]) { seen[m] = 1; names.push(m); }
+    });
+    names.sort();
+    var keep = modelSel.value;
+    modelSel.innerHTML = '<option value="">All models (' + allCycles.length + ')</option>';
+    names.forEach(function (m) {
+      var n = allCycles.filter(function (r) { return r.model_name === m; }).length;
+      var o = document.createElement("option");
+      o.value = m; o.textContent = m + " (" + n + ")";
+      modelSel.appendChild(o);
+    });
+    if (keep && names.indexOf(keep) >= 0) modelSel.value = keep;
+  }
+
+  function get(view, select, order) {
+    var u = cfg.url.replace(/\/+$/, "") + "/rest/v1/" + view +
+            "?select=" + select + (order ? "&order=" + order : "") + "&limit=20000";
+    return fetch(u, { headers: { apikey: cfg.anonKey, Authorization: "Bearer " + cfg.anonKey } })
+      .then(function (r) {
+        if (!r.ok) return r.text().then(function (t) {
+          throw new Error("HTTP " + r.status + " — " + t.slice(0, 160));
+        });
+        return r.json();
+      });
+  }
+
+  function load() {
+    if (!cfg.url || !cfg.anonKey) { msg("<strong>Not configured.</strong>"); return; }
+    csvBtn.disabled = true;
+    msg("Loading…");
+    Promise.all([
+      get("hala_cycles", "run_id,cycle_number,started_at_utc,model_name,cycle_duration_s",
+          "started_at_utc.desc"),
+      get("hala_actuators",
+          "run_id,model_name,des_station,component,vueone_component,state,samples,min_s,mean_s,median_s,max_s")
+    ]).then(function (res) {
+      allCycles = res[0] || [];
+      actuators = res[1] || [];
+      fillModels();
+      applyFilter();
+    }).catch(function (e) {
+      msg("<strong>Could not load data.</strong><br>" + String(e.message || e));
+    });
+  }
+
+  modelSel.addEventListener("change", applyFilter);
   document.getElementById("reload").addEventListener("click", load);
   load();
 })();
