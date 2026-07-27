@@ -233,16 +233,29 @@
     if (keep && names.indexOf(keep) >= 0) modelSel.value = keep;
   }
 
+  // PostgREST caps any single response at 1000 rows no matter what &limit says,
+  // so this pages through until a short page comes back. An explicit order is
+  // required or the paging window is not stable.
+  var PAGE = 1000;
+
   function get(view, select, order) {
-    var u = cfg.url.replace(/\/+$/, "") + "/rest/v1/" + view +
-            "?select=" + select + (order ? "&order=" + order : "") + "&limit=20000";
-    return fetch(u, { headers: { apikey: cfg.anonKey, Authorization: "Bearer " + cfg.anonKey } })
-      .then(function (r) {
+    var base = cfg.url.replace(/\/+$/, "") + "/rest/v1/" + view +
+               "?select=" + select + "&order=" + (order || "run_id.asc");
+    var all = [];
+    function page(offset) {
+      return fetch(base + "&offset=" + offset + "&limit=" + PAGE, {
+        headers: { apikey: cfg.anonKey, Authorization: "Bearer " + cfg.anonKey }
+      }).then(function (r) {
         if (!r.ok) return r.text().then(function (t) {
           throw new Error("HTTP " + r.status + " — " + t.slice(0, 160));
         });
         return r.json();
+      }).then(function (d) {
+        all = all.concat(d || []);
+        return (d && d.length === PAGE) ? page(offset + PAGE) : all;
       });
+    }
+    return page(0);
   }
 
   function load() {
@@ -251,9 +264,11 @@
     msg("Loading…");
     Promise.all([
       get("hala_cycles", "run_id,cycle_number,started_at_utc,model_name,cycle_duration_s",
-          "started_at_utc.desc"),
+          "started_at_utc.desc,run_id.asc,cycle_number.asc"),
+      // ordered by the full primary key so the paging window cannot shift
       get("hala_actuators",
-          "run_id,model_name,des_station,component,vueone_component,state,samples,min_s,mean_s,median_s,max_s")
+          "run_id,model_name,des_station,component,vueone_component,state,samples,min_s,mean_s,median_s,max_s",
+          "run_id.asc,component.asc,state.asc")
     ]).then(function (res) {
       allCycles = res[0] || [];
       actuators = res[1] || [];
